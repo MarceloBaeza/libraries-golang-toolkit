@@ -10,6 +10,11 @@
 //     con ese cuerpo como primera parte.
 //   - LogSender no envía nada: escribe en el log el destinatario, el asunto, el cuerpo y el nombre y tamaño de los
 //     adjuntos (nunca su contenido). Es para desarrollo; New lo elige cuando no hay servidor SMTP configurado.
+//     ADVERTENCIA: el cuerpo completo (con enlaces de un solo uso: verificar correo, restablecer contraseña) queda en el
+//     log, y quien lea el log puede tomar la cuenta. En producción hay que exigir Host (o usar NewSMTPSender, que falla
+//     sin él) en vez de dejar que New caiga a LogSender.
+//   - Si el servidor ya aceptó el mensaje (respondió al DATA) y después falla QUIT, Send devuelve nil y solo avisa en el
+//     log (SMTPConfig.Logger): el correo se entregó y un reintento lo duplicaría.
 //
 // Para Mailjet, Mailjet(cfg) agrega los encabezados que apagan el seguimiento de clics y aperturas (reescribir enlaces
 // rompe los enlaces de un solo uso) y manda Message.Tag como X-MJ-CustomID.
@@ -55,7 +60,12 @@ type Sender interface {
 }
 
 // New elige el Sender: con cfg.Host envía por SMTP (ver NewSMTPSender); sin él devuelve un LogSender y avisa en el log.
-// logger puede ser nil (usa slog.Default()).
+// logger puede ser nil (usa slog.Default()); si cfg.Logger va vacío, el SMTPSender usa este logger.
+//
+// ADVERTENCIA: sin Host, New NO falla: devuelve un LogSender que escribe el cuerpo completo de cada correo en el log,
+// incluidos los enlaces de un solo uso (restablecer contraseña, verificar correo). Un Host vacío por error de
+// configuración en producción filtra esos enlaces a cualquiera que lea los logs. En producción, valida que Host venga
+// configurado antes de llamar a New, o usa NewSMTPSender directamente.
 func New(cfg SMTPConfig, logger *slog.Logger) (Sender, error) {
 	if logger == nil {
 		logger = slog.Default()
@@ -64,11 +74,16 @@ func New(cfg SMTPConfig, logger *slog.Logger) (Sender, error) {
 		logger.Warn("mail: sin servidor SMTP; los correos solo se escriben en el log")
 		return LogSender{Logger: logger}, nil
 	}
+	if cfg.Logger == nil {
+		cfg.Logger = logger
+	}
 	return NewSMTPSender(cfg)
 }
 
-// LogSender no envía nada: deja el correo en el log (sin el contenido de los adjuntos). Solo para desarrollo: el cuerpo
-// puede traer enlaces de un solo uso.
+// LogSender no envía nada: deja el correo en el log (sin el contenido de los adjuntos). Solo para desarrollo.
+//
+// ADVERTENCIA: escribe el cuerpo completo en el log, con los enlaces de un solo uso (restablecer contraseña, verificar
+// correo); quien lea el log puede usarlos. Nunca en producción: ahí hay que exigir SMTPConfig.Host.
 type LogSender struct {
 	// Logger recibe el aviso; nil usa slog.Default().
 	Logger *slog.Logger

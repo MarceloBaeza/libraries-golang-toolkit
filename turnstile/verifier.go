@@ -7,6 +7,14 @@
 // Cloudflare no cuente dos veces el mismo token. Ambos errores se comparan con errors.Is; cuando hay una causa (error de
 // red, JSON inválido) va envuelta junto al sentinel.
 //
+// La respuesta de siteverify se lee con un tope de 64 KiB (maxResponseBytes): una más larga se trata como ilegible
+// (ErrUnavailable), sin leerla entera.
+//
+// Acción: por defecto, si Check.Action y la acción que devuelve Cloudflare vienen las dos, deben coincidir; si
+// Cloudflare no trae acción, no se exige. Con Options.RequireAction la acción pasa a ser obligatoria: quien llama debe
+// nombrarla en Check.Action y Cloudflare debe devolver exactamente esa (vacía o distinta → ErrFailed). Úsalo cuando el
+// widget siempre declara su acción, para que un token resuelto en otro formulario del mismo sitio no sirva aquí.
+//
 // El token del widget dura 5 minutos y sirve una sola vez. Skip no comprueba nada y es solo para desarrollo.
 package turnstile
 
@@ -17,6 +25,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -29,6 +38,8 @@ const (
 	maxTokenLength = 2048
 	attempts       = 3
 	attemptTimeout = 10 * time.Second
+	// maxResponseBytes es lo más que se lee de la respuesta de siteverify (trae unos cientos de bytes).
+	maxResponseBytes = 64 << 10
 )
 
 var (
@@ -42,7 +53,7 @@ var (
 )
 
 // Check es lo que manda el formulario: el token del widget, la IP de quien llama (opcional) y la acción que declaró el
-// widget (opcional; si ambos lados la traen, deben coincidir).
+// widget (opcional; si ambos lados la traen, deben coincidir; con Options.RequireAction es obligatoria).
 type Check struct {
 	Token  string
 	IP     string
@@ -62,12 +73,17 @@ type Options struct {
 	HTTPClient *http.Client
 	// Logger recibe los avisos (Cloudflare caído, secreto inválido, otro dominio). nil usa slog.Default().
 	Logger *slog.Logger
+	// RequireAction exige la acción: Check.Action no puede ir vacía (si va vacía, Verify devuelve ErrFailed sin llamar
+	// a Cloudflare: quien llama debe nombrar la acción) y la respuesta de Cloudflare debe traer esa misma acción; si
+	// viene vacía o distinta, ErrFailed. En false (valor cero) la acción solo se compara cuando ambos lados la traen.
+	RequireAction bool
 }
 
 // Verifier valida el token que entrega el widget. Es seguro para usar en paralelo.
 type Verifier struct {
 	secret   string
 	hostname string
+	action   bool // RequireAction
 	url      string
 	client   *http.Client
 	logger   *slog.Logger
@@ -88,7 +104,7 @@ func New(secret string, opts Options) (*Verifier, error) {
 		logger = slog.Default()
 	}
 	return &Verifier{
-		secret: secret, hostname: strings.TrimSpace(opts.Hostname), url: siteverifyURL,
+		secret: secret, hostname: strings.TrimSpace(opts.Hostname), action: opts.RequireAction, url: siteverifyURL,
 		client: client, logger: logger, backoff: 2 * time.Second,
 	}, nil
 }
@@ -107,6 +123,10 @@ func (v *Verifier) Verify(ctx context.Context, check Check) error {
 	token := strings.TrimSpace(check.Token)
 	if token == "" || len(token) > maxTokenLength {
 		return ErrFailed
+	}
+	if v.action && check.Action == "" {
+		v.logger.ErrorContext(ctx, "turnstile: RequireAction sin Check.Action; quien llama debe nombrar la acción")
+		return fmt.Errorf("%w: falta la acción esperada", ErrFailed)
 	}
 	// La misma clave en cada reintento: Cloudflare no cuenta dos veces la misma comprobación.
 	key, err := newKey()
@@ -161,8 +181,17 @@ func (v *Verifier) call(ctx context.Context, body []byte) (*response, bool, erro
 		v.logger.WarnContext(ctx, "turnstile: error del servicio", "status", reply.StatusCode)
 		return nil, true, fmt.Errorf("%w: HTTP %d", ErrUnavailable, reply.StatusCode)
 	}
+	raw, err := io.ReadAll(io.LimitReader(reply.Body, maxResponseBytes+1))
+	if err != nil {
+		v.logger.WarnContext(ctx, "turnstile: respuesta cortada", "status", reply.StatusCode, "error", err)
+		return nil, false, fmt.Errorf("%w: respuesta ilegible (HTTP %d): %w", ErrUnavailable, reply.StatusCode, err)
+	}
+	if len(raw) > maxResponseBytes {
+		v.logger.WarnContext(ctx, "turnstile: respuesta demasiado larga", "status", reply.StatusCode)
+		return nil, false, fmt.Errorf("%w: respuesta de más de %d bytes (HTTP %d)", ErrUnavailable, maxResponseBytes, reply.StatusCode)
+	}
 	var result response
-	if err := json.NewDecoder(reply.Body).Decode(&result); err != nil {
+	if err := json.Unmarshal(raw, &result); err != nil {
 		v.logger.WarnContext(ctx, "turnstile: respuesta ilegible", "status", reply.StatusCode, "error", err)
 		return nil, false, fmt.Errorf("%w: respuesta ilegible (HTTP %d): %w", ErrUnavailable, reply.StatusCode, err)
 	}
@@ -188,6 +217,13 @@ func (v *Verifier) judge(ctx context.Context, result *response, check Check) err
 	if v.hostname != "" && result.Hostname != v.hostname {
 		v.logger.WarnContext(ctx, "turnstile: comprobación hecha en otro sitio", "hostname", result.Hostname)
 		return ErrFailed
+	}
+	if v.action {
+		if result.Action != check.Action {
+			v.logger.WarnContext(ctx, "turnstile: acción distinta o ausente", "want", check.Action, "got", result.Action)
+			return fmt.Errorf("%w: acción %q, se esperaba %q", ErrFailed, result.Action, check.Action)
+		}
+		return nil
 	}
 	if check.Action != "" && result.Action != "" && result.Action != check.Action {
 		return ErrFailed

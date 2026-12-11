@@ -200,3 +200,100 @@ func TestElErrorDeRedConservaLaCausa(t *testing.T) {
 		t.Fatalf("error = %v: debe envolver la causa", err)
 	}
 }
+
+func TestRequireActionExigeLaAccionExacta(t *testing.T) {
+	cases := []struct {
+		name, body string
+		ok         bool
+	}{
+		{"ausente", `{"success":true,"hostname":"ejemplo.cl"}`, false},
+		{"vacía", `{"success":true,"hostname":"ejemplo.cl","action":""}`, false},
+		{"distinta", `{"success":true,"hostname":"ejemplo.cl","action":"forgot"}`, false},
+		{"mayúsculas", `{"success":true,"hostname":"ejemplo.cl","action":"Register"}`, false},
+		{"igual", `{"success":true,"hostname":"ejemplo.cl","action":"register"}`, true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			v, _, _ := fake(t, reply(c.body))
+			v.action = true
+			err := v.Verify(context.Background(), check)
+			if c.ok && err != nil {
+				t.Fatalf("error = %v", err)
+			}
+			if !c.ok && !errors.Is(err, ErrFailed) {
+				t.Fatalf("error = %v, se esperaba ErrFailed", err)
+			}
+		})
+	}
+}
+
+func TestRequireActionSinAccionDelLlamadorNiLlamaACloudflare(t *testing.T) {
+	v, calls, _ := fake(t, reply(`{"success":true,"action":"register"}`))
+	v.action = true
+	if err := v.Verify(context.Background(), Check{Token: "tok"}); !errors.Is(err, ErrFailed) {
+		t.Fatalf("error = %v", err)
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("llamó a Cloudflare %d veces", calls.Load())
+	}
+}
+
+func TestNewPasaRequireAction(t *testing.T) {
+	v, err := New("secreto", Options{RequireAction: true})
+	if err != nil || !v.action {
+		t.Fatalf("v.action = %v, error = %v", v != nil && v.action, err)
+	}
+}
+
+func TestSinRequireActionSeConservaLoDeAntes(t *testing.T) {
+	// Sin acción en la respuesta o sin acción pedida, pasa; distinta, no.
+	for _, c := range []struct {
+		body   string
+		action string
+		ok     bool
+	}{
+		{`{"success":true}`, "register", true},
+		{`{"success":true,"action":"forgot"}`, "", true},
+		{`{"success":true,"action":"forgot"}`, "register", false},
+		{`{"success":true,"action":"register"}`, "register", true},
+	} {
+		v, _, _ := fake(t, reply(c.body))
+		err := v.Verify(context.Background(), Check{Token: "tok", Action: c.action})
+		if c.ok != (err == nil) || (!c.ok && !errors.Is(err, ErrFailed)) {
+			t.Fatalf("%s con acción %q: error = %v", c.body, c.action, err)
+		}
+	}
+}
+
+func TestRespuestaEnormeFallaCerradoSinLeerlaEntera(t *testing.T) {
+	const total = 64 << 20 // 64 MiB que el cliente no debe leer
+	var written atomic.Int64
+	v, calls, _ := fake(t, func(w http.ResponseWriter, _ captured) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"success":true,"action":"`))
+		chunk := []byte(strings.Repeat("a", 32<<10))
+		for written.Load() < total {
+			n, err := w.Write(chunk)
+			written.Add(int64(n))
+			if err != nil {
+				return
+			}
+		}
+	})
+	if err := v.Verify(context.Background(), check); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("error = %v", err)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("llamadas = %d; una respuesta ilegible no se reintenta", calls.Load())
+	}
+	if written.Load() >= total {
+		t.Fatalf("el servidor alcanzó a escribir %d bytes: el cliente leyó todo", written.Load())
+	}
+}
+
+func TestRespuestaJSONCortadaFallaCerrado(t *testing.T) {
+	v, _, _ := fake(t, reply(`{"success":true,"action":"regi`))
+	if err := v.Verify(context.Background(), check); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("error = %v", err)
+	}
+}

@@ -10,6 +10,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/base64"
+	"log/slog"
 	"math/big"
 	"mime"
 	"mime/multipart"
@@ -29,11 +30,13 @@ type smtpServer struct {
 	tlsConfig *tls.Config
 	// advertiseTLS en false simula un servidor sin STARTTLS.
 	advertiseTLS bool
-	mu           sync.Mutex
-	authLine     string
-	from, to     string
-	data         string
-	done         chan struct{}
+	// quitReply, si no va vacío, es la respuesta a QUIT (p. ej. un 421 para simular que falla tras entregar).
+	quitReply string
+	mu        sync.Mutex
+	authLine  string
+	from, to  string
+	data      string
+	done      chan struct{}
 }
 
 func selfSigned(t *testing.T) tls.Certificate {
@@ -57,13 +60,19 @@ func selfSigned(t *testing.T) tls.Certificate {
 
 func startSMTP(t *testing.T, advertiseTLS bool) *smtpServer {
 	t.Helper()
+	return startSMTPQuit(t, advertiseTLS, "")
+}
+
+// startSMTPQuit es startSMTP con la respuesta a QUIT elegida antes de aceptar la conexión (sin carreras).
+func startSMTPQuit(t *testing.T, advertiseTLS bool, quitReply string) *smtpServer {
+	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = listener.Close() })
 	server := &smtpServer{
-		addr: listener.Addr().String(), advertiseTLS: advertiseTLS, done: make(chan struct{}),
+		addr: listener.Addr().String(), advertiseTLS: advertiseTLS, quitReply: quitReply, done: make(chan struct{}),
 		tlsConfig: &tls.Config{Certificates: []tls.Certificate{selfSigned(t)}, MinVersion: tls.VersionTLS12},
 	}
 	go func() {
@@ -134,6 +143,10 @@ func (s *smtpServer) serve(conn net.Conn) {
 			s.mu.Unlock()
 			reply(current, "250 recibido")
 		case command == "QUIT":
+			if s.quitReply != "" {
+				reply(current, s.quitReply)
+				return
+			}
 			reply(current, "221 chao")
 			return
 		default:
@@ -268,4 +281,39 @@ func TestElTipoDeCorreoNoPuedeInyectarEncabezados(t *testing.T) {
 	if strings.Contains(head, "\r\nBcc:") {
 		t.Fatalf("se coló un encabezado:\n%s", head)
 	}
+}
+
+func TestUnQuitQueFallaTrasEntregarNoEsError(t *testing.T) {
+	server := startSMTPQuit(t, true, "421 se cae")
+	var logged strings.Builder
+	var logMu sync.Mutex
+	m := server.mailer(t)
+	m.cfg.Logger = slog.New(slog.NewTextHandler(lockedWriter{&logMu, &logged}, nil))
+	err := m.Send(context.Background(), Message{To: "ana@ejemplo.cl", Subject: "Hola", Body: "cuerpo"})
+	if err != nil {
+		t.Fatalf("el servidor aceptó el DATA y Send devolvió %v", err)
+	}
+	<-server.done
+	server.mu.Lock()
+	data := server.data
+	server.mu.Unlock()
+	if data == "" {
+		t.Fatal("el servidor no recibió el mensaje")
+	}
+	logMu.Lock()
+	defer logMu.Unlock()
+	if !strings.Contains(logged.String(), "QUIT") {
+		t.Fatalf("no avisó del QUIT fallido; log = %q", logged.String())
+	}
+}
+
+type lockedWriter struct {
+	mu *sync.Mutex
+	w  *strings.Builder
+}
+
+func (l lockedWriter) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.w.Write(p)
 }

@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
 	"mime"
 	"net"
 	"net/mail"
@@ -38,6 +39,8 @@ type SMTPConfig struct {
 	Headers map[string]string
 	// TagHeader es el encabezado donde va Message.Tag (p. ej. «X-MJ-CustomID» en Mailjet). Vacío: el Tag no se envía.
 	TagHeader string
+	// Logger recibe los avisos del envío (p. ej. un QUIT que falla tras entregar el correo). nil usa slog.Default().
+	Logger *slog.Logger
 }
 
 // Mailjet devuelve cfg con los encabezados de Mailjet: sin seguimiento de clics ni aperturas (reescribir los enlaces
@@ -164,7 +167,16 @@ func (m *SMTPSender) deliver(ctx context.Context, from, to string, message []byt
 	if err := writer.Close(); err != nil {
 		return fmt.Errorf("el servidor no aceptó el mensaje: %w", err)
 	}
-	return client.Quit()
+	// El servidor ya aceptó el DATA: el correo está entregado. Si QUIT falla (conexión cortada, plazo vencido), devolver
+	// error haría que quien llama lo reintente y el destinatario lo reciba dos veces; solo se avisa.
+	if err := client.Quit(); err != nil {
+		logger := m.cfg.Logger
+		if logger == nil {
+			logger = slog.Default()
+		}
+		logger.WarnContext(ctx, "mail: el servidor aceptó el correo pero QUIT falló; se da por entregado", "error", err)
+	}
+	return nil
 }
 
 // buildMessage arma el mensaje en UTF-8. Los encabezados salen de mail.Address y del

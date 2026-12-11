@@ -157,6 +157,23 @@ func TestAccesoNoPasaDelTopeDeLaSesion(t *testing.T) {
 	}
 }
 
+func TestAccesoNoSeEmiteConLaSesionTerminada(t *testing.T) {
+	tk := fzTokens(t)
+	for _, notAfter := range []time.Time{time.Now().Add(-time.Second), time.Now().Add(-24 * time.Hour)} {
+		raw, err := tk.IssueAccess(AccessClaims{Subject: "u-1", NotAfter: notAfter})
+		if !errors.Is(err, ErrSessionEnded) || raw != "" {
+			t.Fatalf("NotAfter %v: token %q, error %v; se esperaba ErrSessionEnded", notAfter, raw, err)
+		}
+	}
+	// Cero sigue siendo «sin tope» y uno futuro, válido.
+	if _, err := tk.IssueAccess(AccessClaims{Subject: "u-1"}); err != nil {
+		t.Fatalf("sin tope: %v", err)
+	}
+	if _, err := tk.IssueAccess(AccessClaims{Subject: "u-1", NotAfter: time.Now().Add(time.Minute)}); err != nil {
+		t.Fatalf("tope futuro: %v", err)
+	}
+}
+
 func TestAccessLlevaRolYExtras(t *testing.T) {
 	issuer := tokens(t)
 	raw, err := issuer.IssueAccess(AccessClaims{Subject: "u1", Role: "admin", Extra: map[string]string{"plan": "pro"}})

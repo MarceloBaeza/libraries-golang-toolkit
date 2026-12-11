@@ -35,6 +35,10 @@ var (
 	ErrInvalidToken = errors.New("tokens: token inválido")
 	// ErrExpired: el token venció. Siempre viene junto con ErrInvalidToken.
 	ErrExpired = errors.New("tokens: token vencido")
+	// ErrSessionEnded lo devuelve IssueAccess cuando AccessClaims.NotAfter (el tope de la sesión) no es cero y ya pasó
+	// (o es ahora): la sesión terminó y no se emite un acceso nacido vencido. Quien llama debe pedir iniciar sesión de
+	// nuevo, no reintentar.
+	ErrSessionEnded = errors.New("tokens: la sesión ya terminó")
 )
 
 // signingMethod es el único algoritmo aceptado. Es un valor de golang-jwt que nunca se modifica.
@@ -61,8 +65,8 @@ type AccessClaims struct {
 	Role string
 	// Extra son claims propios de la aplicación («ext»), opcionales. No guardar secretos: el JWT no va cifrado.
 	Extra map[string]string
-	// NotAfter, si no es cero, acota el vencimiento al emitir: el token nunca vive más allá del tope de la sesión. Solo
-	// se usa en IssueAccess; ParseAccess no lo llena.
+	// NotAfter, si no es cero, acota el vencimiento al emitir: el token nunca vive más allá del tope de la sesión. Si ya
+	// no está en el futuro, IssueAccess devuelve ErrSessionEnded. Solo se usa en IssueAccess; ParseAccess no lo llena.
 	NotAfter time.Time
 
 	// ID («jti») y ExpiresAt («exp») los llena ParseAccess; IssueAccess los ignora.
@@ -133,12 +137,17 @@ func (t *Tokens) registered(subject string, expires time.Time) jwt.RegisteredCla
 	}
 }
 
-// IssueAccess firma un token de acceso que vence en AccessTTL (o en claims.NotAfter, si es antes).
+// IssueAccess firma un token de acceso que vence en AccessTTL (o en claims.NotAfter, si es antes). Con un NotAfter no
+// cero que ya no está en el futuro devuelve ErrSessionEnded.
 func (t *Tokens) IssueAccess(claims AccessClaims) (string, error) {
 	if claims.Subject == "" {
 		return "", errors.New("tokens: falta el subject")
 	}
-	expires := time.Now().Add(t.accessTTL)
+	now := time.Now()
+	if !claims.NotAfter.IsZero() && !claims.NotAfter.After(now) {
+		return "", ErrSessionEnded
+	}
+	expires := now.Add(t.accessTTL)
 	if !claims.NotAfter.IsZero() && claims.NotAfter.Before(expires) {
 		expires = claims.NotAfter
 	}
